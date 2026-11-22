@@ -396,18 +396,16 @@ def _reconcile_speaker(character_id, clean_dialogue, source_text, clean_prompt, 
         if any(k in clean_dialogue for k in ('老爹', '我老爹')):
             if lin_id:
                 return lin_id
-        if any(k in clean_dialogue for k in ('泰勒先生', '请问，泰勒', '请问泰勒', '您的儿子', '你父亲')):
+        if any(k in clean_dialogue for k in ('泰勒先生', '请问，泰勒', '请问泰勒', '您的儿子', '你父亲', '您真的是为了全人类')):
             if general_id and (
                 '少将' in source_text
                 or any(k in clean_dialogue for k in ('没有能力', '谁都可以', '你父亲好歹', '过家家', '三体的舰队每分每秒'))
             ):
                 return general_id
-            # Reporter or unnamed conference elite addressing Taylor/Lin Feng
-            if character_id in (taylor_id, lin_id):
-                return ''
+            # Reporter or unnamed conference elite addressing Taylor/Lin Feng — return '' directly so fallback cannot overwrite it!
+            return ''
         if any(k in clean_dialogue for k in ('多余的废话', '不是为了听你成为面壁者', '打断一下', '拯救人类，找到对抗三体人的办法')):
-            if character_id in (taylor_id, lin_id):
-                return ''
+            return ''
         if general_id and any(k in clean_dialogue for k in ('没有能力', '谁都可以，只要不是你', '你父亲好歹', '陪你玩过家家')):
             return general_id
         # 2. Explicit source attribution tags
@@ -476,6 +474,9 @@ def validate_shots(result, current, has_previous_video, characters=None, previou
                 f'镜头 {index} 缺少台词、内心独白或旁白，严禁生成无声空镜。',
                 {'reason': 'silent_shot', 'shotIndex': index},
             )
+        if clean_dialogue and re.match(r'^(?:破壁人讲明了|接下来|一分钟的时间很快|林枫的目光转向)', clean_dialogue):
+            clean_narration = clean_dialogue[:120]
+            clean_dialogue = ''
         raw_vtype = (shot.get('voiceType') or '').strip().lower()
         if clean_dialogue:
             voice_type = 'dialogue'

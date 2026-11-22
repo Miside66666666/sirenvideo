@@ -98,13 +98,13 @@ class StoryboardRegressionTests(unittest.TestCase):
                 {
                     'source': '“请问，泰勒先生，这是否意味着，面壁者具有世袭性质？”',
                     'scene': '新闻发布厅，冷白顶光，记者席人群密集',
-                    'prompt': '写实电影风，5秒镜头。近景跟拍记者举手发问。',
+                    'prompt': '写实电影风，5秒镜头。近景跟拍记者面向泰勒举手发问。',
                     'voiceType': 'dialogue',
                     'dialogue': '请问，泰勒先生，这是否意味着，面壁者具有世袭性质？',
                     'tone': '急切质问',
                     'narration': '',
                     'transition': 'cut',
-                    'characterId': 'taylor',
+                    'characterId': '',
                     'duration': 5,
                 },
                 {
