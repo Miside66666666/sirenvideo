@@ -1,0 +1,66 @@
+[
+  {
+    "title": "发布会宣布代理",
+    "visual": "发布台前的泰勒直视摄像机，面色疲惫，现场闪光灯亮起。",
+    "dialogue": "从今天起，我的儿子将全权代理我的面壁工作。",
+    "role": "taylor",
+    "anchor": "cut",
+    "chapter": 1
+  },
+  {
+    "title": "记者追问世袭",
+    "visual": "硬切记者席。一名记者站起，抬起话筒，其他人纷纷望过去。",
+    "dialogue": "面壁者的职位，可以世袭吗？",
+    "role": "",
+    "anchor": "cut",
+    "chapter": 1
+  },
+  {
+    "title": "电视前的林枫",
+    "visual": "安静房间，电视在前景边缘，屏幕冷光落在侧坐的林枫脸上。他盯着新闻，右手放下遥控器。",
+    "dialogue": "",
+    "role": "lin_feng",
+    "anchor": "cut",
+    "chapter": 1
+  },
+  {
+    "title": "电视倒影",
+    "visual": "延续电视前的林枫。他停住动作，抬起眼，冷光在金丝眼镜上一闪，神色逐渐沉下来。",
+    "dialogue": "",
+    "role": "lin_feng",
+    "anchor": "previous",
+    "chapter": 1
+  },
+  {
+    "title": "三体游戏中的会面",
+    "visual": "闪回。三体游戏的荒凉石室里，一顶旧礼帽先进入画面，冯·诺依曼在阴影中停下脚步，望向画外的泰勒。",
+    "dialogue": "",
+    "role": "neumann",
+    "anchor": "cut",
+    "chapter": 1
+  },
+  {
+    "title": "破壁人的一句话",
+    "visual": "延续上一镜。戴礼帽的人几乎没有表情，抬眼看向泰勒，用很轻的声音说了一句话。",
+    "dialogue": "主不在乎。",
+    "role": "neumann",
+    "anchor": "previous",
+    "chapter": 1
+  },
+  {
+    "title": "泰勒的反应",
+    "visual": "反打泰勒。空旷石室只剩风声，他张口欲言又止，肩膀慢慢垂下。",
+    "dialogue": "",
+    "role": "taylor",
+    "anchor": "cut",
+    "chapter": 1
+  },
+  {
+    "title": "林枫下定决心",
+    "visual": "切回开头的房间，林枫仍坐在电视前。他的表情从迟疑变得坚定，嘴唇不动。用平静坚定的画外旁白。",
+    "dialogue": "要救我爸，就得把这件事接过来。",
+    "role": "lin_feng",
+    "anchor": "lin_feng",
+    "chapter": 1
+  }
+]
