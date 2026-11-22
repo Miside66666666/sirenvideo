@@ -45,6 +45,26 @@ class StoryboardRegressionTests(unittest.TestCase):
         self.assertNotIn('不紧抿嘴唇', fixed)
         self.assertNotIn('咆哮', fixed)
 
+    def test_rejects_multi_speaker_merged_dialogue(self):
+        current = '“等等！你不能这么做！”“做不做是我的自由，这里是自由的国度。”'
+        payload = {
+            'shots': [{
+                'source': current,
+                'scene': '现代闭门会议室，冷白顶光，欧美政商精英围坐',
+                'prompt': '写实电影风，5秒镜头。双人过肩镜头拍两人争执。',
+                'voiceType': 'dialogue',
+                'dialogue': '等等！你不能这么做！”做不做是我的自由，这里是自由的国度。',
+                'tone': '激动争辩',
+                'narration': '',
+                'transition': 'cut',
+                'characterId': 'lin_feng',
+                'duration': 5,
+            }]
+        }
+        with self.assertRaises(storyboard.StoryboardError) as ctx:
+            storyboard.validate_shots(payload, current, False, SAMPLE_CHARS)
+        self.assertEqual(ctx.exception.detail.get('reason'), 'multi_speaker_dialogue')
+
     def test_rejects_silent_empty_shot(self):
         current = '林枫结束和自己老爹的电话，走入会议室，气定神闲地在主位坐下。'
         payload = {
