@@ -220,6 +220,8 @@ class StoryboardAgent:
             payload['max_tokens'] = 6144
             payload['response_format'] = _shot_schema()
         else:
+            payload['temperature'] = temperature
+            payload['max_tokens'] = 6144
             payload['response_format'] = {'type': 'json_object'}
         gate = self._local_lock if _is_local_url(self.url) else nullcontext()
         try:
