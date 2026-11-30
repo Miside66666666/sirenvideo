@@ -13,15 +13,21 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import RLock
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import uuid4
 
+import mastering
 import media
+import storage
 from chapters import ChapterError, MAX_VIDEO_BYTES
 from characters import CHAR_ID_PATTERN, CharacterError, MAX_IMAGE_BYTES
 from gpu_cluster import ComfyPool
+from lipsync_engine import LipSyncEngine
 from passage_video import ChapterAutomator, PassageJobs, assemble_chapter, maybe_assemble_chapter
+from pipeline_scheduler import Lane, PipelineScheduler, Task
+from resource_monitor import ResourceMonitor
 from rework_studio import ACTIVE, ApiError, PassageClipStudio, render_local, shot_name, validate_edit
+from speech_engine import SpeechEngine
 from storyboard import StoryboardAgent
 from catalog import Catalog, CatalogError, DEMO_CLIP, DEMO_NOVEL, ID_PATTERN, MAX_SOURCE_BYTES
 
@@ -492,6 +498,72 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(result)
             return
 
+        qa_passage = re.fullmatch(
+            rf'/api/novels/({ID_PATTERN})/chapters/([0-9]{{1,6}})/passages/([0-9]{{1,6}})/qa(?:/(run|approve))?', path)
+        if qa_passage:
+            novel_id, chap_s, pass_s, qa_act = qa_passage.groups()
+            key = (novel_id, int(chap_s), int(pass_s))
+            if self.command in ('GET', 'HEAD'):
+                rep = self.server.passage_jobs.read_qa_report(key)
+                self.json_response(rep or {
+                    'novelId': novel_id, 'chapter': int(chap_s), 'passage': int(pass_s),
+                    'clipId': f'p{chap_s}-{pass_s}', 'status': 'unchecked', 'shots': [],
+                })
+            elif self.command == 'POST':
+                body = self.body() if int(self.headers.get('Content-Length') or '0') > 0 else {}
+                action = qa_act or body.get('action') or 'run'
+                try:
+                    if action == 'approve':
+                        res = self.server.passage_jobs.approve_hitl(key, note=body.get('note', ''))
+                    else:
+                        res = self.server.passage_jobs.inspect_passage_shots(
+                            key, shot_index=body.get('shotIndex'), run_attribution=True,
+                        )
+                except ChapterError as error:
+                    raise ApiError(str(error)) from error
+                self.json_response(res)
+            else:
+                raise ApiError('不支持此请求方式。', 405)
+            return
+
+        if path == '/api/storage/sync':
+            if self.command != 'POST':
+                raise ApiError('请使用 POST 触发对象存储同步。', 405)
+            store = storage.default_store()
+            sync_res = store.sync_local_data(self.server.catalog.root)
+            self.json_response({**sync_res, 'stats': store.stats(force=True)})
+            return
+
+        if path == '/api/qa/run-all':
+            if self.command != 'POST':
+                raise ApiError('请使用 POST 触发批量质检。', 405)
+            body = self.body() if int(self.headers.get('Content-Length') or '0') > 0 else {}
+            target_novel = body.get('novelId')
+            novels_to_scan = [catalog.novel(target_novel)] if target_novel else catalog.list_novels()
+            inspected = []
+            for bk in novels_to_scan:
+                if not bk:
+                    continue
+                for cl in (bk.get('clips') or []):
+                    parsed = self.server.passage_studio.parse_clip_id(cl.get('id', ''))
+                    if not parsed:
+                        continue
+                    try:
+                        rep = self.server.passage_jobs.inspect_passage_shots((bk['id'], parsed[0], parsed[1]))
+                        inspected.append(rep['clipId'])
+                    except ChapterError:
+                        continue
+            self.json_response({**self.server.passage_jobs.qa_summary(target_novel), 'inspectedClips': inspected})
+            return
+
+        if path == '/api/v6/status' and self.command in ('GET', 'HEAD'):
+            self.json_response({
+                'speech': self.server.speech_engine.health(),
+                'lipsync': self.server.lipsync_engine.health(),
+                'mastering': {'enabled': True, 'targetLufs': -16.0, 'bgmDucking': True, 'tightCut': True},
+            })
+            return
+
         tasks_route = re.fullmatch(rf'/api/novels/({ID_PATTERN})/tasks', path)
         if tasks_route and self.command in ('GET', 'HEAD'):
             novel_id = tasks_route[1]
@@ -499,6 +571,134 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError('找不到该小说。', 404)
             self.json_response({'tasks': catalog.chapters.list_tasks(novel_id)})
             return
+
+        ep_route = re.fullmatch(rf'/api/novels/({ID_PATTERN})/episodes(?:/([a-zA-Z0-9_-]+)(?:/(video))?)?', path)
+        if ep_route:
+            novel_id, ep_id, ep_op = ep_route.groups()
+            book = catalog.novel(novel_id)
+            if book is None:
+                raise ApiError('找不到该小说。', 404)
+            ep_dir = catalog.chapters.novel_directory(novel_id) / 'episodes'
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            ep_store = getattr(self.server, 'episode_jobs', None)
+            if ep_store is None:
+                ep_store = {}
+                self.server.episode_jobs = ep_store
+            ep_lock = getattr(self.server, 'episode_lock', None)
+            if ep_lock is None:
+                ep_lock = RLock()
+                self.server.episode_lock = ep_lock
+
+            if ep_id and ep_op == 'video' and self.command in ('GET', 'HEAD'):
+                mp4 = ep_dir / f'{ep_id}.mp4'
+                if not mp4.is_file():
+                    raise ApiError('剧场版合集尚未生成或文件不存在。', 404)
+                self.serve_file(mp4)
+                return
+
+            if not ep_id and self.command in ('GET', 'HEAD'):
+                with ep_lock:
+                    jobs_list = [dict(v) for v in ep_store.values() if v.get('novelId') == novel_id]
+                known_ids = {j['id'] for j in jobs_list}
+                for mp4 in sorted(ep_dir.glob('*.mp4'), key=lambda p: p.stat().st_mtime, reverse=True):
+                    eid = mp4.stem
+                    if eid not in known_ids:
+                        jobs_list.append({
+                            'id': eid,
+                            'novelId': novel_id,
+                            'title': eid,
+                            'status': 'ready',
+                            'videoUrl': f'/api/novels/{novel_id}/episodes/{eid}/video',
+                            'sizeMB': round(mp4.stat().st_size / (1024 * 1024), 2),
+                        })
+                self.json_response({'episodes': jobs_list})
+                return
+
+            if not ep_id and self.command == 'POST':
+                body = self.body()
+                raw_chapters = body.get('chapters')
+                if not isinstance(raw_chapters, list) or not raw_chapters:
+                    raise ApiError('请提供非空章节号列表 chapters，例如 [4, 5, 6]。')
+                chap_nums = [int(c) for c in raw_chapters]
+                title = str(body.get('title') or f'E_{chap_nums[0]}_{chap_nums[-1]}').strip()[:40]
+                safe_title = re.sub(r'[^a-zA-Z0-9_-]+', '_', title).strip('_') or 'episode'
+                include_cards = bool(body.get('includeTitleCards', True))
+
+                entries = []
+                for ch_num in chap_nums:
+                    mp4 = catalog.chapters.chapter_video_path(novel_id, ch_num)
+                    if not mp4.is_file():
+                        raise ApiError(f'第 {ch_num} 章尚未生成完整章节视频，请先完成该章合片。', 400)
+                    detail = catalog.chapters.detail(novel_id, ch_num) or {}
+                    entries.append({
+                        'path': mp4,
+                        'label': f'第 {ch_num} 章',
+                        'title': detail.get('title') or f'第{ch_num}章',
+                    })
+
+                eid = f'{safe_title}_{uuid4().hex[:6]}'
+                out_mp4 = ep_dir / f'{eid}.mp4'
+                record = {
+                    'id': eid,
+                    'novelId': novel_id,
+                    'title': title,
+                    'chapters': chap_nums,
+                    'status': 'queued',
+                    'message': f'已提交 CPU 通道合成剧场版合集（第 {chap_nums[0]}–{chap_nums[-1]} 章）…',
+                    'videoUrl': None,
+                    'createdAt': datetime.now(timezone.utc).isoformat(),
+                }
+                with ep_lock:
+                    ep_store[eid] = record
+
+                def _run_merge(_t):
+                    with ep_lock:
+                        ep_store[eid].update(status='running', message='正在执行多章剧场版无缝合并与片头卡渲染…')
+                    res = mastering.merge_chapters_to_episode(entries, out_mp4, include_title_cards=include_cards)
+                    with ep_lock:
+                        ep_store[eid].update(
+                            status='ready',
+                            message='剧场版合集已导出完成。',
+                            videoUrl=f'/api/novels/{novel_id}/episodes/{eid}/video',
+                            telemetry=res,
+                            sizeMB=res.get('sizeMB'),
+                        )
+                    return res
+
+                def _on_merge_fail(_t, exc):
+                    with ep_lock:
+                        ep_store[eid].update(status='failed', message=f'合集导出失败：{str(exc)[:200]}')
+
+                self.server.scheduler.submit(
+                    Task(
+                        id=f'episode:{novel_id}:{eid}',
+                        kind='master',
+                        lane=Lane.CPU,
+                        priority=(999, 0, 0, 0),
+                        payload={'novelId': novel_id, 'episodeId': eid, 'chapters': chap_nums},
+                    ),
+                    fn=_run_merge,
+                    on_fail=_on_merge_fail,
+                )
+                self.json_response(record, 202)
+                return
+
+            if ep_id and not ep_op and self.command in ('GET', 'HEAD'):
+                with ep_lock:
+                    rec = ep_store.get(ep_id)
+                if rec is None:
+                    mp4 = ep_dir / f'{ep_id}.mp4'
+                    if mp4.is_file():
+                        rec = {
+                            'id': ep_id, 'novelId': novel_id, 'title': ep_id,
+                            'status': 'ready', 'videoUrl': f'/api/novels/{novel_id}/episodes/{ep_id}/video',
+                            'sizeMB': round(mp4.stat().st_size / (1024 * 1024), 2),
+                        }
+                    else:
+                        raise ApiError('找不到该剧场版合集任务。', 404)
+                self.json_response(rec)
+                return
+            raise ApiError('不支持此请求方式。', 405)
 
         char_route = re.fullmatch(
             rf'/api/novels/({ID_PATTERN})/characters(?:/({CHAR_ID_PATTERN})(?:/(image))?)?', path)
@@ -572,6 +772,67 @@ class Handler(BaseHTTPRequestHandler):
                     self.serve_file(record[0], attachment=record[1])
                 else:
                     self.json_response(record)
+            elif path == '/api/overview':
+                novels_list = catalog.list_novels()
+                total_chapters = sum(int(n.get('chapterCount') or 0) for n in novels_list)
+                total_chars = 0
+                total_scenes = 0
+                total_voices = 0
+                ready_chapters = 0
+                ready_passages = 0
+                all_scenes = []
+                all_voices = []
+                for item in novels_list:
+                    nid = item['id']
+                    a_sum = catalog.chapters.assets_summary(nid)
+                    total_chars += a_sum['characterCount']
+                    total_scenes += a_sum['sceneCount']
+                    total_voices += a_sum['voiceRefCount']
+                    for sc in a_sum['scenes']:
+                        all_scenes.append({**sc, 'novelId': nid, 'novelTitle': item['title']})
+                    for vc in a_sum['voices']:
+                        all_voices.append({**vc, 'novelId': nid, 'novelTitle': item['title']})
+                    v_info = catalog.chapters.video_catalog(nid, only_ready=True)
+                    ready_chapters += int(v_info.get('readyChapters') or 0)
+                    for ep in v_info.get('chapters') or []:
+                        ready_passages += int(ep.get('completedCount') or 0)
+                self.json_response({
+                    'novelCount': len(novels_list),
+                    'totalChapters': total_chapters,
+                    'readyChapters': ready_chapters,
+                    'readyPassages': ready_passages,
+                    'characterCount': total_chars,
+                    'sceneCount': total_scenes,
+                    'voiceRefCount': total_voices,
+                    'storyModel': catalog.chapters.agent.model if catalog.chapters.agent else '',
+                    'mode': 'comfy' if self.server.comfy_pool.enabled else 'demo',
+                    'cluster': self.server.comfy_pool.status(force_refresh=False),
+                    'ledger': catalog.ledger.stats(),
+                    'scenes': all_scenes[:24],
+                    'voices': all_voices[:24],
+                })
+            elif re.fullmatch(rf'/api/novels/({ID_PATTERN})/assets', path):
+                a_match = re.fullmatch(rf'/api/novels/({ID_PATTERN})/assets', path)
+                nid = a_match[1]
+                book = catalog.novel(nid)
+                if book is None:
+                    raise ApiError('找不到该小说。', 404)
+                self.json_response({'novel': {'id': book['id'], 'title': book['title']}, **catalog.chapters.assets_summary(nid)})
+            elif re.fullmatch(rf'/api/novels/({ID_PATTERN})/scenes/([a-zA-Z0-9_.-]+)', path):
+                s_match = re.fullmatch(rf'/api/novels/({ID_PATTERN})/scenes/([a-zA-Z0-9_.-]+)', path)
+                nid, fname = s_match.groups()
+                scenes_dir = catalog.chapters.scenes_directory(nid).resolve()
+                target = (scenes_dir / fname).resolve()
+                if not target.is_relative_to(scenes_dir) or not target.is_file():
+                    raise ApiError('找不到该场景参考图。', 404)
+                self.serve_file(target)
+            elif re.fullmatch(rf'/api/novels/({ID_PATTERN})/voices/({CHAR_ID_PATTERN})', path):
+                vc_match = re.fullmatch(rf'/api/novels/({ID_PATTERN})/voices/({CHAR_ID_PATTERN})', path)
+                nid, cid = vc_match.groups()
+                v_path = catalog.characters.voice_ref_path(nid, cid)
+                if not v_path or not v_path.is_file():
+                    raise ApiError('该角色暂无演戏声纹母带。', 404)
+                self.serve_file(v_path)
             elif path == '/api/videos':
                 only_ready = 'onlyReady=1' in (urlsplit(self.path).query or '')
                 books = []
@@ -585,10 +846,31 @@ class Handler(BaseHTTPRequestHandler):
                         'chapters': v_info['chapters'],
                     })
                 self.json_response({'novels': books})
+            elif path == '/api/storage':
+                self.json_response(storage.default_store().stats(force=True))
+            elif path == '/api/storage/presign':
+                qs = parse_qs(urlsplit(self.path).query or '')
+                obj_key = (qs.get('key') or [''])[0].strip()
+                if not obj_key:
+                    raise ApiError('缺少对象 key 参数。')
+                url = storage.default_store().presign_url(obj_key)
+                if not url:
+                    raise ApiError('MinIO 未在线或对象不存在。', 404)
+                self.json_response({'key': obj_key, 'url': url})
+            elif path == '/api/qa/summary':
+                self.json_response(self.server.passage_jobs.qa_summary())
             elif path == '/api/ledger':
                 self.json_response(catalog.ledger.stats())
             elif path in ('/api/cluster', '/api/gpus'):
                 self.json_response(self.server.comfy_pool.status(force_refresh=True))
+            elif path == '/api/system/utilization':
+                qs = parse_qs(urlsplit(self.path).query or '')
+                since = (qs.get('since') or [None])[0]
+                mon = getattr(self.server, 'monitor', None)
+                if mon is None:
+                    self.json_response({'samples': [], 'summary': {}, 'scheduler': None})
+                else:
+                    self.json_response(mon.query(since=since))
             elif re.fullmatch(rf'/api/novels/({ID_PATTERN})/videos(?:/([0-9]{{1,6}}))?', path):
                 v_match = re.fullmatch(rf'/api/novels/({ID_PATTERN})/videos(?:/([0-9]{{1,6}}))?', path)
                 novel_id, chap_str = v_match.groups()
@@ -606,8 +888,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.json_response({'novel': {'id': book['id'], 'title': book['title']}, **v_info})
             elif path in ('/api/project', clip_root):
                 book = catalog.novel(DEMO_NOVEL)
+                fallback_clip = {'id': DEMO_CLIP, 'title': '早期示例片段 (v0)'}
                 self.json_response({**studio.overview(), 'novel': {'id': book['id'], 'title': book['title']},
-                                    'clip': book['clips'][0]})
+                                    'clip': fallback_clip, 'availableClips': book['clips']})
             elif re.fullmatch(rf'/api/novels/({ID_PATTERN})/clips/(p[0-9]{{1,6}}-[0-9]{{1,6}})', path):
                 clip_match = re.fullmatch(rf'/api/novels/({ID_PATTERN})/clips/(p[0-9]{{1,6}}-[0-9]{{1,6}})', path)
                 novel_id, clip_id = clip_match.groups()
@@ -620,6 +903,8 @@ class Handler(BaseHTTPRequestHandler):
                     **self.server.passage_studio.overview(key),
                     'novel': {'id': book['id'], 'title': book['title']},
                     'clip': {'id': clip_id, 'title': f'第{parsed[0]}章 · 片段 {parsed[1]}'},
+                    'availableClips': book['clips'],
+                    'qaReport': self.server.passage_jobs.read_qa_report(key),
                 })
             elif path.startswith('/media/passages/'):
                 resolved = self.server.passage_studio.media_path(path)
@@ -631,7 +916,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path.startswith('/api/'):
                 raise ApiError('找不到这个操作。', 404)
             else:
-                page = path in ('/', '/videos', '/videos/') or re.fullmatch(
+                page = path in (
+                    '/', '/console', '/console/', '/market', '/market/', '/assets', '/assets/',
+                    '/cluster', '/cluster/', '/qa', '/qa/', '/videos', '/videos/',
+                ) or re.fullmatch(
                     rf'/novels/{ID_PATTERN}(?:/videos|/clips/(?:{re.escape(DEMO_CLIP)}|p[0-9]{{1,6}}-[0-9]{{1,6}}))?/?', path)
                 asset = DIST / ('index.html' if page else path.lstrip('/'))
                 if not asset.resolve().is_relative_to(DIST):
@@ -688,10 +976,26 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = do_DELETE = handle_request
 
 
+def _load_dotenv(env_path):
+    """Load KEY=VALUE pairs from project .env without overriding explicitly set environment variables."""
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding='utf-8').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, val = line.split('=', 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
 def main():
+    _load_dotenv(ROOT.parent / '.env')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8765)
-    parser.add_argument('--data-dir', type=Path, default=ROOT / 'data')
+    parser.add_argument('--data-dir', type=Path, default=Path(os.environ.get('STORY_DATA_DIR') or (ROOT / 'data')))
     parser.add_argument('--sample-dir', type=Path, default=ROOT / 'sample')
     parser.add_argument('--sample-source', type=Path, default=ROOT.parent.parent / '破壁三体.txt',
                         help='可选，示例小说的本地原稿路径')
@@ -723,8 +1027,8 @@ def main():
             parsed = urlsplit(single_url.strip())
             if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.query or parsed.fragment:
                 parser.error('--comfy-url 需要是 auto、单个 HTTP(S) 地址或逗号分隔的多卡地址。')
-    if not all(shutil.which(name) for name in ('ffmpeg', 'ffprobe')):
-        parser.error('请将 FFmpeg 和 ffprobe 放在 PATH 中。')
+    if not all(shutil.which(name) or Path(name).is_file() for name in (media.ffmpeg_bin(), media.ffprobe_bin())):
+        parser.error('请将 FFmpeg 和 ffprobe 放在 PATH 中，或通过 FFMPEG_BIN / FFPROBE_BIN 指定路径。')
     if not (args.sample_dir / 'plan.json').is_file():
         parser.error('找不到演示项目。请保留 backend/sample。')
     data_dir = args.data_dir.resolve()
@@ -732,21 +1036,30 @@ def main():
     primary_comfy = comfy_pool.primary_url()
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
         server.catalog = Catalog(data_dir, args.sample_dir.resolve(), args.sample_source.resolve())
+        server.scheduler = PipelineScheduler(server.catalog.connect)
         server.studio = Studio(server.catalog.assets, server.catalog.jobs, primary_comfy)
         server.studio.worker = ThreadPoolExecutor(max_workers=8)
         server.comfy_pool = comfy_pool
         server.catalog.chapters.agent = agent
         server.passage_jobs = PassageJobs(server.catalog.chapters, server.studio.worker, server.catalog.assets,
-                                          primary_comfy, ledger=server.catalog.ledger, comfy_pool=comfy_pool)
+                                          primary_comfy, ledger=server.catalog.ledger, comfy_pool=comfy_pool,
+                                          scheduler=server.scheduler)
         server.chapter_automator = ChapterAutomator(server.catalog.chapters, server.passage_jobs)
         server.passage_studio = PassageClipStudio(server.catalog.chapters, server.catalog.assets,
                                                   server.studio.worker, primary_comfy,
                                                   ledger=server.catalog.ledger, comfy_pool=comfy_pool)
+        server.speech_engine = SpeechEngine(data_dir / 'speech_cache')
+        server.lipsync_engine = LipSyncEngine()
+        server.monitor = ResourceMonitor(data_dir / 'logs', scheduler=server.scheduler)
+        server.monitor.start()
         print(f'http://127.0.0.1:{args.port}  {"ComfyUI-Pool" if args.comfy_url else "本地演示"}', flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            server.monitor.stop()
+            server.scheduler.shutdown(wait=False)
 
 
 if __name__ == '__main__':

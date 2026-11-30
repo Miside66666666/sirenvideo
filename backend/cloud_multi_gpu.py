@@ -227,11 +227,17 @@ def main():
     parser.add_argument('--password-env', default='CLOUD_SSH_PASSWORD', help='读取 SSH 密码的环境变量名')
     parser.add_argument('--base-port', type=int, default=8188, help='云端 ComfyUI 起始端口')
     parser.add_argument('--local-base-port', type=int, default=18188, help='本地转发起始端口')
+    parser.add_argument('--v6-studio-port', type=int, default=int(os.environ.get('V6_STUDIO_PORT', '18200')),
+                        help='云端 v6.0 演戏语音(IndexTTS2)与对口型(LatentSync/MuseTalk)网关转发端口（0 禁用）')
     parser.add_argument('--comfy-dir', default='', help='显式指定云端 ComfyUI 目录')
     parser.add_argument('--ram-per-instance-gb', type=int, default=24, help='每个 ComfyUI 进程预估所需系统内存 GB')
     parser.add_argument('--max-gpus', type=int, default=0, help='最多启用前 N 张卡（0 表示全部可用卡）')
     parser.add_argument('--force-all', action='store_true', help='忽略主机系统内存保护限制，强行每卡都起一个进程')
     parser.add_argument('--probe-only', action='store_true', help='仅探测云端 GPU 与内存状况并退出')
+    parser.add_argument('--forward', default='',
+                        help='额外转发的云端端口（逗号分隔，支持 PORT 或 LOCAL:REMOTE，例如 --forward 8765）')
+    parser.add_argument('--forward-only', action='store_true',
+                        help='仅转发 --forward 指定端口，不探测/启动云端 ComfyUI')
     parser.add_argument('--nodes-file', type=Path, default=DEFAULT_NODES_FILE, help='写入活跃节点池列表的路径')
     args = parser.parse_args()
 
@@ -240,6 +246,41 @@ def main():
     password = os.environ.get(args.password_env, '')
     if not password:
         parser.error(f'请设置环境变量 {args.password_env} 以提供 SSH 密码。')
+
+    extra_forwards = []
+    for item in (args.forward or '').split(','):
+        tok = item.strip()
+        if not tok:
+            continue
+        if ':' in tok:
+            lp, rp = tok.split(':', 1)
+            extra_forwards.append((int(lp), int(rp)))
+        else:
+            p = int(tok)
+            extra_forwards.append((p, p))
+
+    if args.forward_only:
+        if not extra_forwards:
+            parser.error('--forward-only 需要配合 --forward 指定端口（例如 --forward 8765）。')
+        mgr = TunnelManager(args.host, args.port, args.user, password)
+        mgr.get_transport()
+        servers = []
+        for l_port, r_port in extra_forwards:
+            srv = MultiTunnelServer(l_port, r_port, mgr.get_transport)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append(srv)
+            print(f'SSH 隧道已打通 [Forward]: http://127.0.0.1:{l_port} -> 127.0.0.1:{r_port}', flush=True)
+        print('仅端口转发模式运行中，按 Ctrl+C 停止。', flush=True)
+        try:
+            while True:
+                time.sleep(5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            for srv in servers:
+                srv.shutdown()
+                srv.server_close()
+        return
 
     client = ssh_connect(args.host, args.port, args.user, password)
     info = probe_remote(client)
@@ -295,6 +336,18 @@ def main():
         url = f'http://127.0.0.1:{l_port}'
         urls.append(url)
         print(f'SSH 隧道已打通 [GPU {gpu_idx}]: {url} -> 127.0.0.1:{r_port}', flush=True)
+
+    if args.v6_studio_port > 0:
+        v6_srv = MultiTunnelServer(args.v6_studio_port, args.v6_studio_port, mgr.get_transport)
+        threading.Thread(target=v6_srv.serve_forever, daemon=True).start()
+        servers.append(v6_srv)
+        print(f'SSH 隧道已打通 [v6 Audio/LipSync]: http://127.0.0.1:{args.v6_studio_port} -> 127.0.0.1:{args.v6_studio_port}', flush=True)
+
+    for l_port, r_port in extra_forwards:
+        ex_srv = MultiTunnelServer(l_port, r_port, mgr.get_transport)
+        threading.Thread(target=ex_srv.serve_forever, daemon=True).start()
+        servers.append(ex_srv)
+        print(f'SSH 隧道已打通 [Extra]: http://127.0.0.1:{l_port} -> 127.0.0.1:{r_port}', flush=True)
 
     write_nodes_file(args.nodes_file, urls, info)
     print(f'活跃 GPU 节点池已写入 {args.nodes_file}（共 {len(urls)} 路并发），按 Ctrl+C 停止转发。', flush=True)

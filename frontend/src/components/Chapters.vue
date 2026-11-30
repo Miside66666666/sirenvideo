@@ -329,26 +329,26 @@ onUnmounted(() => clearInterval(generationTimer))
   <section aria-label="分镜导演台">
     <section v-if="showTasks" class="diag-drawer" aria-label="任务诊断日志">
       <div class="diag-head">
-        <h3><Activity :size="16" style="color: #5eead4;" /> 分镜生成任务日志与错误诊断（最近 {{ tasks.length }} 条）</h3>
+        <h3><Activity :size="16" style="color: var(--accent);" /> 分镜生成任务日志与错误诊断（最近 {{ tasks.length }} 条）</h3>
         <div style="display: flex; gap: 8px;">
-          <button type="button" class="btn btn-dark btn-sm" @click="fetchTasks"><RotateCcw :size="13" /> 刷新</button>
-          <button type="button" class="icon-btn icon-btn-dark" aria-label="关闭日志" @click="emit('close-tasks')"><X :size="15" /></button>
+          <button type="button" class="btn btn-outline btn-sm" @click="fetchTasks"><RotateCcw :size="13" /> 刷新</button>
+          <button type="button" class="icon-btn" aria-label="关闭日志" @click="emit('close-tasks')"><X :size="15" /></button>
         </div>
       </div>
-      <p v-if="!tasks.length" style="font-size: 12px; color: #94a3b8;">暂无分镜生成任务记录。</p>
+      <p v-if="!tasks.length" style="font-size: 12px; color: var(--muted);">暂无分镜生成任务记录。</p>
       <div v-else class="diag-list">
         <div v-for="t in tasks" :key="t.id" class="diag-row">
           <div class="diag-row-top">
-            <span class="pill" :class="t.status === 'success' ? 'pill-dark-accent' : t.status === 'error' ? 'pill-danger' : 'pill-dark'">
+            <span class="pill" :class="t.status === 'success' ? 'pill-green' : t.status === 'error' ? 'pill-danger' : 'pill-blue'">
               {{ t.status === 'success' ? '成功' : t.status === 'error' ? '失败' : '运行中' }}
             </span>
             <strong>第 {{ t.chapter }} 章 · 片段 {{ t.passage }}</strong>
-            <span style="color: #94a3b8;">模型：{{ t.model }}</span>
-            <span v-if="t.shotCount" style="color: #94a3b8;">{{ t.shotCount }} 镜</span>
-            <span v-if="t.durationMs" style="color: #94a3b8;">{{ (t.durationMs / 1000).toFixed(2) }}s</span>
-            <span style="margin-left: auto; color: #64748b;">{{ fmtTime(t.created) }}</span>
+            <span style="color: var(--muted);">模型：{{ t.model }}</span>
+            <span v-if="t.shotCount" style="color: var(--muted);">{{ t.shotCount }} 镜</span>
+            <span v-if="t.durationMs" style="color: var(--muted);">{{ (t.durationMs / 1000).toFixed(2) }}s</span>
+            <span style="margin-left: auto; color: var(--muted-2);">{{ fmtTime(t.created) }}</span>
           </div>
-          <p v-if="t.errorMessage" style="color: #fca5a5;">{{ t.errorMessage }}</p>
+          <p v-if="t.errorMessage" style="color: var(--danger);">{{ t.errorMessage }}</p>
           <div v-if="t.errorDetail?.quote" class="diag-quote">
             <div>诊断原因：{{ t.errorDetail.detail }}</div>
             <div style="margin-top: 3px;">模型实际输出引文：{{ t.errorDetail.quote }}</div>
@@ -370,7 +370,7 @@ onUnmounted(() => clearInterval(generationTimer))
       <aside class="chapter-rail" aria-label="章节目录">
         <div class="chapter-rail-head">
           <span>章节目录</span>
-          <span class="pill pill-dark">{{ contents.length }} 章</span>
+          <span class="pill pill-blue">{{ contents.length }} 章</span>
         </div>
         <input v-model="filter" type="search" placeholder="搜索章节标题或序号…" />
         <ul class="chapter-list-items">
@@ -451,10 +451,10 @@ onUnmounted(() => clearInterval(generationTimer))
               <a class="btn btn-primary btn-sm" :href="passage.videoUrl" target="_blank" rel="noopener">
                 <Film :size="14" /> 查看片段成片
               </a>
-              <a v-if="passage.reworkClipId" class="btn btn-dark btn-sm" :href="`/novels/${novelId}/clips/${passage.reworkClipId}`">
+              <a v-if="passage.reworkClipId" class="btn btn-soft-blue btn-sm" :href="`/novels/${novelId}/clips/${passage.reworkClipId}`">
                 <ScanLine :size="14" /> 单镜返工工作台
               </a>
-              <button type="button" class="btn btn-ghost btn-sm" :disabled="busy || generating" @click="removeVideo">
+              <button type="button" class="btn btn-danger btn-sm" :disabled="busy || generating" @click="removeVideo">
                 <Trash2 :size="14" /> 删除重做
               </button>
             </template>
@@ -577,8 +577,11 @@ onUnmounted(() => clearInterval(generationTimer))
                 <div class="shot-card-title">
                   <span class="shot-num">SHOT {{ String(shot.index).padStart(2, '0') }}</span>
                   <span style="font-size: 12px; color: var(--muted); font-weight: 500;">{{ fmtClock(shotStart(shotIdx)) }} – {{ fmtClock(shotStart(shotIdx) + shotDur(shot)) }}</span>
-                  <span class="pill" :class="shot.voiceType === 'inner' ? 'pill-amber' : shot.dialogue ? 'pill-accent' : ''" style="font-size: 11px;">
+                  <span class="pill" :class="shot.voiceType === 'inner' ? 'pill-amber' : shot.dialogue ? 'pill-blue' : ''" style="font-size: 11px;">
                     {{ voiceTypeLabel(shot.dialogue ? 'dialogue' : (shot.voiceType || 'narration')) }}
+                  </span>
+                  <span v-if="shot.sceneId" class="pill pill-green mono" style="font-size: 10.5px;" title="v5 固定场景双图锁定 ID">
+                    scene:{{ shot.sceneId }}
                   </span>
                 </div>
                 <div class="shot-controls-row">

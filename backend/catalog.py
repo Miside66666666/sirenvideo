@@ -163,11 +163,58 @@ class Catalog:
             'cover': '/media/sample/shot_006.jpg' if row['novel_id'] == DEMO_NOVEL else None,
         }
 
+    def _passage_clips(self, novel_id):
+        """Discover real generated passage clips (p{chapter}-{passage}) with shot MP4s, newest chapter first."""
+        pv_root = self.chapters.novel_directory(novel_id) / 'passage_videos'
+        if not pv_root.is_dir():
+            return []
+        found = []
+        for chap_dir in pv_root.iterdir():
+            if not chap_dir.is_dir() or not chap_dir.name.isdigit():
+                continue
+            chap_num = int(chap_dir.name)
+            gen_root = chap_dir / '.generation'
+            if not gen_root.is_dir():
+                continue
+            for p_dir in gen_root.iterdir():
+                if not p_dir.is_dir() or not p_dir.name.isdigit():
+                    continue
+                shots = sorted(p_dir.glob('shot-[0-9][0-9].mp4'))
+                if not shots:
+                    continue
+                p_num = int(p_dir.name)
+                found.append((
+                    -chap_num, p_num,
+                    {
+                        'id': f'p{chap_num}-{p_num}',
+                        'title': f'第{chap_num}章 · 片段 {p_num}',
+                        'chapter': chap_num,
+                        'passage': p_num,
+                        'duration': len(shots) * 5,
+                        'shotCount': len(shots),
+                        'cover': f'/media/passages/{novel_id}/{chap_num}/{p_num}/shot-01-poster.jpg',
+                    },
+                ))
+        found.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in found]
+
+    def _novel_clips(self, novel_id, db_clips):
+        real_clips = self._passage_clips(novel_id)
+        if real_clips:
+            return real_clips
+        return [self.clip_json(clip) for clip in db_clips if clip['novel_id'] == novel_id]
+
+    def _novel_cover(self, novel_id):
+        scenes = self.chapters.list_scenes(novel_id)
+        if scenes:
+            return scenes[0]['imageUrl']
+        return '/media/sample/shot_001.jpg' if novel_id == DEMO_NOVEL else None
+
     def novel_json(self, row, clips, chapter_count=0, character_count=0):
         novel_id = row['id']
         return {
             'id': novel_id, 'title': row['title'], 'created': row['created'],
-            'cover': '/media/sample/shot_001.jpg' if novel_id == DEMO_NOVEL else None,
+            'cover': self._novel_cover(novel_id),
             'clips': clips,
             'chapterCount': chapter_count,
             'characterCount': character_count,
@@ -184,7 +231,7 @@ class Catalog:
         return [
             self.novel_json(
                 novel,
-                [self.clip_json(clip) for clip in clips if clip['novel_id'] == novel['id']],
+                self._novel_clips(novel['id'], clips),
                 chapter_counts.get(novel['id'], 0),
                 character_counts.get(novel['id'], 0),
             )
@@ -200,7 +247,7 @@ class Catalog:
                                (novel_id,)).fetchall()
             chapter_count = db.execute('SELECT COUNT(*) FROM chapters WHERE novel_id = ?', (novel_id,)).fetchone()[0]
             character_count = db.execute('SELECT COUNT(*) FROM characters WHERE novel_id = ?', (novel_id,)).fetchone()[0]
-        return self.novel_json(row, [self.clip_json(clip) for clip in clips], chapter_count, character_count)
+        return self.novel_json(row, self._novel_clips(novel_id, clips), chapter_count, character_count)
 
     def get_source(self, novel_id):
         with closing(self.connect()) as db:

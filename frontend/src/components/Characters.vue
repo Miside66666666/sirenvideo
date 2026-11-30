@@ -182,9 +182,13 @@ async function uploadImage(event) {
         <div v-else class="char-body">
           <div class="char-name-row">
             <h3>{{ item.name }}</h3>
-            <span class="pill" :class="{ 'pill-accent': item.imageUrl }">{{ item.imageUrl ? '已有参考图' : '纯文字设定' }}</span>
+            <div style="display: flex; gap: 5px; flex-wrap: wrap;">
+              <span class="pill" :class="{ 'pill-blue': item.imageUrl }">{{ item.imageUrl ? '已有参考图' : '纯文字设定' }}</span>
+              <span v-if="item.hasVoiceRef" class="pill pill-green">已锁声纹</span>
+            </div>
           </div>
           <p class="char-desc">{{ item.appearance }}</p>
+          <audio v-if="item.voiceRefUrl" :src="item.voiceRefUrl" controls preload="none" style="width: 100%; height: 32px; margin-bottom: 4px;" />
           <div class="char-actions">
             <button type="button" class="btn btn-ghost btn-sm" :disabled="busy" @click="startEdit(item)"><Pencil :size="13" /> 编辑</button>
             <button type="button" class="btn btn-danger btn-sm" style="margin-left: auto;" :disabled="busy" @click="removeCharacter(item)"><Trash2 :size="13" /> 删除</button>

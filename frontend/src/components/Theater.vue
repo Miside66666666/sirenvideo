@@ -17,6 +17,50 @@ const selectedPassageIndex = ref(null) // null = play merged full chapter MP4
 const autoNext = ref(true)
 const ledger = ref(null)
 const playerEl = ref(null)
+const mergingEp = ref(false)
+const episodes = ref([])
+const epNotice = ref('')
+
+async function loadEpisodes() {
+  if (!currentNovel.value?.id) return
+  try {
+    const res = await fetch(`/api/novels/${currentNovel.value.id}/episodes`)
+    if (res.ok) {
+      const data = await res.json()
+      episodes.value = data.episodes || []
+    }
+  } catch (_) {}
+}
+
+async function exportEpisodeBundle() {
+  if (mergingEp.value || !currentNovel.value?.id) return
+  const readyNums = readyChapters.value.filter(c => c.ready).map(c => c.chapter)
+  if (!readyNums.length) {
+    epNotice.value = '当前暂无已合成完整章节视频，请先完成整章合片。'
+    return
+  }
+  mergingEp.value = true
+  epNotice.value = `正在后台导出第 ${readyNums[0]}–${readyNums[readyNums.length - 1]} 章剧场版合集…`
+  try {
+    const res = await fetch(`/api/novels/${currentNovel.value.id}/episodes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chapters: readyNums,
+        title: `E_CH${readyNums[0]}_${readyNums[readyNums.length - 1]}`,
+        includeTitleCards: true,
+      }),
+    })
+    const data = await res.json()
+    if (!res.ok) throw new Error(data.error || '提交剧场版合集失败')
+    epNotice.value = data.message || '合集导出任务已提交。'
+    await loadEpisodes()
+  } catch (err) {
+    epNotice.value = err?.message || '剧场版合集导出失败。'
+  } finally {
+    mergingEp.value = false
+  }
+}
 
 const currentNovel = computed(() =>
   novels.value.find(item => item.id === activeNovelId.value) || novels.value[0] || null
@@ -81,6 +125,7 @@ async function load() {
       }
     }
     pickDefaultEpisode()
+    await loadEpisodes()
   } catch (err) {
     error.value = err?.message || '读取追剧列表失败。'
   } finally {
@@ -140,7 +185,7 @@ onMounted(load)
   <section class="theater-wrap" aria-label="追剧看片馆">
     <div class="theater-head">
       <div>
-        <h2><Film :size="18" style="color: #34d399; vertical-align: -3px;" /> 追剧看片馆 · 小说 → 章节连播</h2>
+        <h2><Film :size="18" style="color: var(--accent);" /> 追剧看片馆 · 小说 → 章节连播</h2>
         <p>按「小说 → 第几章节」分类汇总已成片视频，支持整章连续追剧、分段切镜检查与单镜局部补拍</p>
       </div>
       <div class="theater-head-actions">
@@ -148,10 +193,31 @@ onMounted(load)
           <input v-model="autoNext" type="checkbox" />
           <span>播完自动连播下一集</span>
         </label>
-        <span v-if="ledger" class="pill pill-dark" title="模型推理内容指纹缓存命中统计">
-          <Sparkles :size="12" style="color: #6ee7b7;" /> 幂等缓存 {{ ledger.readyEntries }} 镜 · 复用省算力 {{ ledger.totalCacheHits }} 次
+        <span v-if="ledger" class="pill pill-blue" title="模型推理内容指纹缓存命中统计">
+          <Sparkles :size="12" /> 幂等缓存 {{ ledger.readyEntries }} 镜 · 复用省算力 {{ ledger.totalCacheHits }} 次
         </span>
-        <button type="button" class="btn btn-dark btn-sm" @click="load"><RotateCcw :size="13" /> 刷新剧集</button>
+        <button type="button" class="btn btn-primary btn-sm" :disabled="mergingEp || !readyChapters.length" @click="exportEpisodeBundle">
+          <LoaderCircle v-if="mergingEp" :size="13" class="spin" />
+          <Sparkles v-else :size="13" />
+          一键导出剧场版合集
+        </button>
+        <button type="button" class="btn btn-outline btn-sm" @click="load"><RotateCcw :size="13" /> 刷新剧集</button>
+      </div>
+    </div>
+
+    <div v-if="epNotice || episodes.length" class="panel" style="padding: 12px 16px; margin-bottom: 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+      <span style="font-size: 12.5px; color: var(--ink);">{{ epNotice || `已导出 ${episodes.length} 份剧场版合集` }}</span>
+      <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+        <a
+          v-for="ep in episodes.slice(0, 4)"
+          :key="ep.id"
+          :href="ep.videoUrl || '#'"
+          :download="ep.videoUrl ? `${ep.title || ep.id}.mp4` : undefined"
+          class="pill"
+          :class="ep.status === 'ready' ? 'pill-green' : ep.status === 'failed' ? 'pill-danger' : 'pill-blue'"
+        >
+          {{ ep.title || ep.id }} · {{ ep.status === 'ready' ? `下载 (${ep.sizeMB || '?'}MB)` : ep.status }}
+        </a>
       </div>
     </div>
 
@@ -202,10 +268,10 @@ onMounted(load)
           <div>
             <h3>
               {{ currentNovel?.title }} · {{ currentEpisode?.label }} {{ currentEpisode?.title }}
-              <span v-if="selectedPassageIndex != null" class="pill pill-dark-accent" style="margin-left: 6px;">
+              <span v-if="selectedPassageIndex != null" class="pill pill-blue">
                 第 {{ selectedPassageIndex }} 片段
               </span>
-              <span v-else class="pill pill-dark-accent" style="margin-left: 6px;">整章完整连播</span>
+              <span v-else class="pill pill-green">整章完整连播</span>
             </h3>
             <p class="theater-ep-meta">
               <span v-if="selectedPassageIndex == null">时长 {{ fmtDur(currentEpisode?.durationSeconds) }}</span>
@@ -217,7 +283,7 @@ onMounted(load)
             <a v-if="currentReworkUrl" :href="currentReworkUrl" class="btn btn-primary btn-sm">
               <ScanLine :size="14" /> 单镜返工 / 局部补拍
             </a>
-            <a v-if="activeSourceUrl" :href="activeSourceUrl" download class="btn btn-dark btn-sm">
+            <a v-if="activeSourceUrl" :href="activeSourceUrl" download class="btn btn-outline btn-sm">
               <ArrowDownToLine :size="14" /> 下载 MP4
             </a>
           </div>
@@ -249,7 +315,7 @@ onMounted(load)
       <aside class="theater-rail" aria-label="章节选集">
         <div class="theater-rail-head">
           <strong>{{ currentNovel?.title }} · 剧集列表</strong>
-          <span class="pill pill-dark">{{ readyChapters.length }}/{{ currentNovel?.totalChapters || readyChapters.length }} 章</span>
+          <span class="pill pill-blue">{{ readyChapters.length }}/{{ currentNovel?.totalChapters || readyChapters.length }} 章</span>
         </div>
         <div class="theater-ep-list">
           <button
@@ -262,10 +328,10 @@ onMounted(load)
           >
             <div class="theater-ep-item-top">
               <span class="theater-ep-num">{{ ep.label }}</span>
-              <span v-if="ep.ready" style="color: #34d399; font-size: 11px; display: inline-flex; align-items: center; gap: 3px;">
+              <span v-if="ep.ready" style="color: var(--success); font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 3px;">
                 <Check :size="12" /> 整章已合 ({{ fmtDur(ep.durationSeconds) }})
               </span>
-              <span v-else style="color: #fbbf24; font-size: 11px;">分片 {{ ep.completedCount }}/{{ ep.passageCount }}</span>
+              <span v-else style="color: var(--amber); font-size: 11px; font-weight: 600;">分片 {{ ep.completedCount }}/{{ ep.passageCount }}</span>
             </div>
             <div class="theater-ep-item-title">{{ ep.title }}</div>
           </button>

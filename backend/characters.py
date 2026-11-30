@@ -17,6 +17,27 @@ SAMPLE_ROLES = (
     ('major_general', '少将', '五十岁左右军方将领，黑色短发、深橄榄绿军官常服、金色将星领章与肩章，面容威严。', 'major_general_ref.png'),
 )
 
+# Default per-character reference voice presets for MiniMax H3 ref_audios timbre locking.
+# Lin Feng shares `yunxi` with his first-person Inner OS so spoken dialogue and inner monologue match seamlessly.
+DEFAULT_ROLE_VOICE_PRESETS = {
+    'lin_feng': (
+        'yunxi', '+0%', '+0Hz',
+        '看来地球联合理事会那边也很麻烦啊，不过没关系，一切都在我的掌控之中。',
+    ),
+    'taylor': (
+        'yunyang', '-4%', '-6Hz',
+        '从今天开始，所有人必须严格服从指挥，一切行动都在计划之中。',
+    ),
+    'neumann': (
+        'yunjian', '-8%', '-8Hz',
+        '您的计划早已被彻底看穿，然而这并不重要，因为主不在乎。',
+    ),
+    'major_general': (
+        'yunjian', '+4%', '-4Hz',
+        '在座各位的时间都很宝贵，我们聚集在这里是为了拯救整个人类文明！',
+    ),
+}
+
 
 class CharacterError(Exception):
     pass
@@ -75,11 +96,14 @@ class CharacterLibrary:
         return f'/api/novels/{novel_id}/characters/{char_id}/image?v={image_name}' if image_name else None
 
     def _serialize(self, row):
+        voice_path = self.voice_ref_path(row['novel_id'], row['id'])
         return {
             'id': row['id'],
             'name': row['name'],
             'appearance': row['appearance'],
             'imageUrl': self.image_url(row['novel_id'], row['id'], row['image_name']),
+            'hasVoiceRef': bool(voice_path),
+            'voiceRefUrl': f'/api/novels/{row["novel_id"]}/voices/{row["id"]}' if voice_path else None,
         }
 
     def list_for(self, novel_id):
@@ -130,6 +154,53 @@ class CharacterLibrary:
             db.execute(
                 'INSERT INTO characters VALUES (?, ?, ?, ?, ?, ?)',
                 (char_id, novel_id, clean_name, clean_appearance, None, now),
+            )
+        return self.get(novel_id, char_id)
+
+    def ensure(self, novel_id, char_id, name, appearance):
+        """Idempotently register an auto-discovered character (by id or name) for v5 automation."""
+        clean_id = re.sub(r'[^a-z0-9_]+', '_', (char_id or '').strip().lower()).strip('_')[:32]
+        clean_name = (name or '').strip()[:40]
+        clean_appearance = (appearance or '').strip()[:400] or f'{clean_name}，写实电影风格角色'
+        if not clean_name:
+            return None
+        if not clean_id:
+            clean_id = 'c_' + uuid4().hex[:10]
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self.connect()) as db, db:
+            by_id = db.execute(
+                'SELECT id FROM characters WHERE novel_id = ? AND id = ?',
+                (novel_id, clean_id),
+            ).fetchone()
+            if by_id:
+                return self.get(novel_id, by_id['id'])
+            by_name = db.execute(
+                'SELECT id FROM characters WHERE novel_id = ? AND name = ?',
+                (novel_id, clean_name),
+            ).fetchone()
+            if by_name:
+                return self.get(novel_id, by_name['id'])
+            db.execute(
+                'INSERT INTO characters VALUES (?, ?, ?, ?, ?, ?)',
+                (clean_id, novel_id, clean_name, clean_appearance, None, now),
+            )
+        return self.get(novel_id, clean_id)
+
+    def attach_local_image(self, novel_id, char_id, image_name):
+        """Bind a generated portrait PNG inside characters/ directory to an existing character row."""
+        target = self.directory(novel_id) / image_name
+        if not target.is_file():
+            return None
+        with closing(self.connect()) as db, db:
+            row = db.execute(
+                'SELECT id FROM characters WHERE novel_id = ? AND id = ?',
+                (novel_id, char_id),
+            ).fetchone()
+            if not row:
+                return None
+            db.execute(
+                'UPDATE characters SET image_name = ? WHERE novel_id = ? AND id = ?',
+                (image_name, novel_id, char_id),
             )
         return self.get(novel_id, char_id)
 
@@ -225,3 +296,43 @@ class CharacterLibrary:
             return None
         path = self.directory(novel_id) / row['image_name']
         return path if path.is_file() else None
+
+    def voice_ref_path(self, novel_id, char_id):
+        """Return an existing dramatic voice reference WAV for H3 ref_audios locking (never flat Edge-TTS)."""
+        if not re.fullmatch(CHAR_ID_PATTERN, char_id or ''):
+            return None
+        folder = self.directory(novel_id)
+        for ext in ('.wav', '.mp3', '.flac'):
+            custom = folder / f'{char_id}_voice{ext}'
+            if custom.is_file() and custom.stat().st_size > 4000:
+                return custom
+        return None
+
+    def cache_voice_ref_from_video(self, novel_id, char_id, source_video, max_seconds=3.5):
+        """Extract a tight, zero-dead-air dramatic acting vocal master (2.0-3.5s pure speech) for H3 ref_audios."""
+        if not re.fullmatch(CHAR_ID_PATTERN, char_id or '') or self.voice_ref_path(novel_id, char_id):
+            return None
+        import media
+        folder = self.directory(novel_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f'{char_id}_voice.wav'
+        pending = folder / f'.{char_id}_voice_{uuid4().hex[:8]}.wav'
+        try:
+            media.ffmpeg(
+                '-y', '-i', str(source_video), '-vn',
+                '-af', 'highpass=f=120,lowpass=f=7600,'
+                       'silenceremove=start_periods=1:start_duration=0.10:start_threshold=-28dB:'
+                       'stop_periods=-1:stop_duration=0.35:stop_threshold=-30dB,'
+                       'areverse,silenceremove=start_periods=1:start_duration=0.06:start_threshold=-30dB,areverse,'
+                       'loudnorm=I=-16:TP=-1.5:LRA=9',
+                '-t', f'{float(max_seconds):.2f}', '-ar', '44100', '-ac', '1', '-c:a', 'pcm_s16le', str(pending),
+            )
+            dur = float(media.probe(pending, 'format=duration').get('format', {}).get('duration', 0) or 0)
+            if dur >= 1.2 and pending.stat().st_size > 16000:
+                pending.replace(target)
+                return target
+        except Exception:
+            pass
+        finally:
+            pending.unlink(missing_ok=True)
+        return None

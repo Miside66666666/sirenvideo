@@ -12,6 +12,7 @@ from threading import Lock
 from uuid import uuid4
 
 import media
+import storage
 from storyboard import StoryboardError, TRANSITIONS, VOICE_TYPES
 
 MAX_EXTRACTED = 12_000_000
@@ -24,7 +25,7 @@ CHAPTER = re.compile(
 SPECIAL = re.compile(r'^(序章|楔子|引子|前言|终章|終章|尾声|尾聲|后记|後記|番外)(?:[\s：:·\-—].*|[一二三四五六七八九十\d]+.*)?$')
 TOC_TRAILER = re.compile(r'[.．·…]{2,}\s*\d+\s*$')
 META = re.compile(r'^(?:书名|書名|作者|作品名|整理|制作|字数)\s*[:：]')
-DIALOGUE = re.compile(r'“([^”\n]{1,100})”|「([^」\n]{1,100})」')
+DIALOGUE = re.compile(r'“([^”\n]{1,100})”|「([^」\n]{1,100})」|"([^"\n]{1,100})"')
 
 
 class ChapterError(Exception):
@@ -72,6 +73,8 @@ def identify_heading(line):
     text = re.sub(r'^#{1,6}\s+|\s+#+$', '', text).strip()
     if text.startswith('**') and text.endswith('**'):
         text = text[2:-2].strip()
+    if (text.startswith('【') and text.endswith('】')) or (text.startswith('[') and text.endswith(']')):
+        text = text[1:-1].strip()
     normalized = unicodedata.normalize('NFKC', text)
     if len(normalized) > 105 or TOC_TRAILER.search(normalized):
         return None
@@ -125,13 +128,20 @@ def split_chapters(text):
 
 
 CONNECTORS = ('同样', '然而', '不过', '但是', '可是', '于是', '因此', '所以', '另一方面', '甚至', '而且', '一支', '这种')
+SPEAKER_REACTION_CUES = (
+    '循着声音', '顺着声音', '闻言', '听到', '听了', '挑了挑', '挑眉', '转头',
+    '回头', '看向', '望向', '入目的', '冷笑', '反问', '回答', '答道', '说道', '问道',
+)
+SPEAKER_INTRO_CUES = ('冒出', '传来', '响起', '插话', '打断', '高喊', '质问', '问道', '问')
 
 
 def _split_score(text, start, end, target):
     distance = abs(end - start - target)
     before = text[start:end].rstrip()
     after = text[end:].lstrip()
-    last_line = before.splitlines()[-1].strip() if before else ''
+    before_lines = [ln.strip() for ln in before.splitlines() if ln.strip()]
+    last_line = before_lines[-1] if before_lines else ''
+    prev_line = before_lines[-2] if len(before_lines) >= 2 else ''
     next_line = after.splitlines()[0].strip() if after else ''
     penalty = 0
     if last_line.endswith(('？', '?', '……', '：', ':', '，', ',')):
@@ -140,13 +150,21 @@ def _split_score(text, start, end, target):
         penalty += 420
     if next_line.startswith(CONNECTORS) or next_line in ('……', '...'):
         penalty += 420
-    if len(next_line) <= 35 and next_line.endswith(('？', '?')) and not next_line.startswith(('“', '「')):
+    if len(next_line) <= 35 and next_line.endswith(('？', '?')) and not next_line.startswith(('“', '「', '"')):
         penalty += 380
-    if last_line.startswith(('“', '「')) and next_line.startswith(('“', '「')):
+    if last_line.startswith(('“', '「', '"')) and next_line.startswith(('“', '「', '"')):
         penalty += 380
-    if next_line.startswith(('“', '「')) and last_line.endswith(('道', '说', '问', '喊', '笑')):
+    if next_line.startswith(('“', '「', '"')) and last_line.endswith(('道', '说', '问', '喊', '笑')):
         penalty += 480
-    if last_line.endswith(('”', '」')) and next_line and not next_line.startswith(('“', '「')):
+    # Never sever an opening challenge/quote at the tail of a passage from the immediate reaction/speaker reveal in the next line
+    is_last_quote = last_line.startswith(('“', '「', '"')) and last_line.endswith(('”', '」', '"'))
+    next_head = next_line[:24]
+    if is_last_quote and (
+        any(cue in next_head for cue in SPEAKER_REACTION_CUES)
+        or any(cue in prev_line[-18:] for cue in SPEAKER_INTRO_CUES)
+    ):
+        penalty += 520
+    elif last_line.endswith(('”', '」', '"')) and next_line and not next_line.startswith(('“', '「', '"')):
         penalty -= 60
     if '\n\n' in text[max(start, end - 3):min(len(text), end + 2)]:
         penalty -= 120
@@ -180,10 +198,10 @@ def draft_shots(text):
     for portion in passages(text, target=215):
         evidence = portion['text'].strip()
         lines = [line.strip() for line in evidence.splitlines() if line.strip()]
-        narration = next((line for line in lines if not line.startswith(('“', '「'))), lines[0])
+        narration = next((line for line in lines if not line.startswith(('“', '「', '"'))), lines[0])
         quote = DIALOGUE.search(evidence)
         visual = re.split(r'[。！？!?；;]', narration, maxsplit=1)[0][:120].strip() or narration[:120]
-        dialogue = (quote[1] or quote[2]) if quote else ''
+        dialogue = (quote[1] or quote[2] or quote[3]) if quote else ''
         storyboard.append({
             'index': len(storyboard) + 1, 'source': evidence,
             'prompt': f'写实电影风，{media.SHOT_SECONDS}秒镜头。围绕这一原文描绘可见动作、人物神情和场景：{visual}。',
@@ -436,6 +454,48 @@ class ChapterLibrary:
     def video_url(novel_id, number, passage):
         return f'/api/novels/{novel_id}/chapters/{number}/passages/{passage}/video'
 
+    def scenes_directory(self, novel_id):
+        return self.novel_directory(novel_id) / 'scenes'
+
+    def list_scenes(self, novel_id):
+        folder = self.scenes_directory(novel_id)
+        if not folder.is_dir():
+            return []
+        items = []
+        for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+            if not path.is_file() or path.suffix.lower() not in ('.png', '.jpg', '.jpeg', '.webp'):
+                continue
+            st = path.stat()
+            items.append({
+                'id': path.stem,
+                'filename': path.name,
+                'imageUrl': f'/api/novels/{novel_id}/scenes/{path.name}',
+                'sizeBytes': st.st_size,
+                'updatedAt': datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+            })
+        return items
+
+    def assets_summary(self, novel_id):
+        scenes = self.list_scenes(novel_id)
+        chars = self.characters.list_for(novel_id) if self.characters else []
+        voices = [
+            {
+                'id': c['id'],
+                'name': c['name'],
+                'voiceRefUrl': c['voiceRefUrl'],
+            }
+            for c in chars if c.get('hasVoiceRef')
+        ]
+        return {
+            'novelId': novel_id,
+            'scenes': scenes,
+            'characters': chars,
+            'voices': voices,
+            'sceneCount': len(scenes),
+            'characterCount': len(chars),
+            'voiceRefCount': len(voices),
+        }
+
     def save_video(self, novel_id, number, passage, size, stream):
         detail = self.detail(novel_id, number)
         if detail is None or not 1 <= passage <= detail['passageCount']:
@@ -476,6 +536,8 @@ class ChapterLibrary:
                 partial.replace(path)
         finally:
             partial.unlink(missing_ok=True)
+        store = storage.default_store()
+        store.put_file_async(store.key_for_passage_video(novel_id, number, passage), path, 'video/mp4')
         return {'videoUrl': self.video_url(novel_id, number, passage)}
 
     def delete_video(self, novel_id, number, passage):
@@ -529,7 +591,7 @@ class ChapterLibrary:
             prior = self.unpack_draft(self.read_draft((novel_id, prev_number, prev_passage)))
             if prior['shots']:
                 previous_shots = [
-                    {key: shot.get(key, '') for key in ('prompt', 'dialogue', 'characterId', 'scene')}
+                    {key: shot.get(key, '') for key in ('prompt', 'dialogue', 'characterId', 'scene', 'sceneId')}
                     for shot in prior['shots'][-2:]
                 ]
             has_previous_video = self.video_path(novel_id, prev_number, prev_passage).is_file()
@@ -537,10 +599,11 @@ class ChapterLibrary:
         next_index = passage if next_chapter is detail else 0
         following = next_chapter['passages'][next_index]['text'] if next_chapter and next_chapter['passages'] else ''
         characters = self.characters.prompt_entries(novel_id) if self.characters else []
+        existing_scenes = [s['id'] for s in self.list_scenes(novel_id)]
         return {'chapter': detail['title'], 'passage': passage,
                 'previous': previous, 'current': pieces[passage - 1]['text'], 'following': following,
                 'previousApprovedShots': previous_shots, 'hasPreviousVideo': has_previous_video,
-                'characters': characters,
+                'characters': characters, 'existingScenes': existing_scenes,
                 'existingDraft': [{key: shot[key] for key in ('source', 'prompt', 'dialogue')}
                                   for shot in existing['shots']]}
 
@@ -560,11 +623,21 @@ class ChapterLibrary:
             for shot, edit in zip(draft['shots'], edits):
                 if not isinstance(edit, dict) or edit.get('index') != shot['index']:
                     raise ChapterError('提交的镜头编号无效。')
+                prev_prompt = shot.get('prompt', '')
+                prev_dialogue = shot.get('dialogue', '')
                 for field, maximum in (('prompt', 2000), ('dialogue', 200)):
                     value = edit.get(field)
                     if not isinstance(value, str) or len(value.strip()) > maximum or (field == 'prompt' and not value.strip()):
                         raise ChapterError('每个镜头需要填写提示词，台词最多 200 字。')
                     shot[field] = value.strip()
+                if 'h3Prompt' in edit and isinstance(edit.get('h3Prompt'), str):
+                    clean_h3 = edit['h3Prompt'].strip()[:4000]
+                    if clean_h3:
+                        shot['h3Prompt'] = clean_h3
+                    else:
+                        shot.pop('h3Prompt', None)
+                elif shot['prompt'] != prev_prompt or shot['dialogue'] != prev_dialogue:
+                    shot.pop('h3Prompt', None)
                 transition = edit.get('transition', shot['transition'])
                 if transition not in TRANSITIONS:
                     raise ChapterError('请选择正确的接镜方式。')
@@ -577,6 +650,12 @@ class ChapterLibrary:
                 if not isinstance(scene, str) or len(scene.strip()) > 200:
                     raise ChapterError('统一场景描述最多 200 字。')
                 shot['scene'] = scene.strip()
+                if 'sceneId' in edit and isinstance(edit.get('sceneId'), str):
+                    clean_sid = re.sub(r'[^a-zA-Z0-9_-]+', '', edit['sceneId'].strip())[:48]
+                    if clean_sid:
+                        shot['sceneId'] = clean_sid
+                    else:
+                        shot.pop('sceneId', None)
                 tone = edit.get('tone', shot.get('tone', ''))
                 if not isinstance(tone, str) or len(tone.strip()) > 80:
                     raise ChapterError('说话语气最多 80 字。')
@@ -603,12 +682,27 @@ class ChapterLibrary:
             t0 = time.monotonic()
             if self.agent:
                 try:
-                    shots = self.agent.generate(self.draft_context(novel_id, number, passage, detail, draft))
+                    ctx = self.draft_context(novel_id, number, passage, detail, draft)
+                    if hasattr(self.agent, 'generate_bundle'):
+                        bundle = self.agent.generate_bundle(ctx)
+                        shots = bundle['shots']
+                        scenes = bundle.get('scenes') or []
+                        new_chars = bundle.get('newCharacters') or []
+                    else:
+                        shots = self.agent.generate(ctx)
+                        scenes, new_chars = [], []
                 except StoryboardError as error:
                     duration_ms = round((time.monotonic() - t0) * 1000)
                     self._log_task_finish(task_id, 'error', 0, duration_ms, str(error), error.detail)
                     raise ChapterError(str(error)) from error
+                if new_chars and self.characters and hasattr(self.characters, 'ensure'):
+                    for nc in new_chars:
+                        self.characters.ensure(novel_id, nc.get('id'), nc.get('name'), nc.get('appearance'))
                 draft = {'shots': shots, 'origin': 'agent', 'reviewed': False}
+                if scenes:
+                    draft['scenes'] = scenes
+                if new_chars:
+                    draft['newCharacters'] = new_chars
             else:
                 shots = draft_shots(text)
                 for index, shot in enumerate(shots):
@@ -616,7 +710,8 @@ class ChapterLibrary:
                 draft = {'shots': shots, 'origin': 'rule', 'reviewed': False}
             duration_ms = round((time.monotonic() - t0) * 1000)
             self._log_task_finish(task_id, 'success', len(shots), duration_ms)
-        encoded = json.dumps({name: draft[name] for name in ('shots', 'origin')}, ensure_ascii=False)
+        payload = {name: draft[name] for name in ('shots', 'origin', 'scenes', 'newCharacters') if name in draft}
+        encoded = json.dumps(payload, ensure_ascii=False)
         with self.lock, closing(self.connect()) as db, db:
             if self.read_draft(key) != row:
                 raise ChapterError('这份分镜刚刚已更新，请重新打开当前片段。')

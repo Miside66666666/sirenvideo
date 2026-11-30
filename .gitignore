@@ -1,6 +1,9 @@
+.env
 frontend/node_modules/
 backend/data/
 comparisons/
+final_videos/
+docs/cloud_probe_report.json
 __pycache__/
 *.pyc
 *.pyo

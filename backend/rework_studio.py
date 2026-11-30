@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
+import fonts
 import media
 from catalog import ID_PATTERN
 from idempotency import build_fingerprint
@@ -69,6 +70,12 @@ def validate_edit(data, max_duration=None):
         'kind': kind, 'audio': audio, 'prompt': prompt.strip(), 'captions': clean,
         'quality': quality, 'idempotencyKey': idem.strip() if isinstance(idem, str) and idem.strip() else None,
     }
+    raw_h3 = data.get('h3Prompt')
+    if isinstance(raw_h3, str) and raw_h3.strip():
+        result['h3Prompt'] = raw_h3.strip()[:4000]
+    raw_dur = data.get('duration')
+    if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(raw_dur):
+        result['duration'] = max(media.MIN_SHOT_SECONDS, min(media.MAX_SHOT_SECONDS, int(round(raw_dur))))
     if kind == 'patch':
         patch_mode = data.get('patchMode', 'blend')
         if patch_mode not in ('fl2v', 'blend'):
@@ -83,16 +90,20 @@ def validate_edit(data, max_duration=None):
 
 
 def render_local(source, target, captions, mute, zoom=False, narration_file=None, duration=None):
-    sec = float(duration or media.SHOT_SECONDS)
-    probe = media.probe(source, 'stream=codec_type,width,height')
+    probe = media.probe(source, 'format=duration:stream=codec_type,width,height,duration')
     size = next(item for item in probe['streams'] if item['codec_type'] == 'video')
     width, height = size['width'], size['height']
+    try:
+        src_dur = float(probe.get('format', {}).get('duration') or 0)
+    except (TypeError, ValueError):
+        src_dur = 0.0
+    sec = max(float(duration or media.SHOT_SECONDS), src_dur) if src_dur > 0 else float(duration or media.SHOT_SECONDS)
     filters = ['fps=24', 'format=yuv420p']
     if zoom:
         filters.append(f'crop=trunc(iw*0.92/2)*2:trunc(ih*0.92/2)*2,scale={width}:{height}')
     if captions:
         media.write_ass(target.parent / 'caption.ass', captions, width, height)
-        filters.append('ass=caption.ass')
+        filters.append(fonts.ass_filter('caption.ass'))
     arguments = ['-y', '-i', str(source.resolve())]
     has_audio = any(item['codec_type'] == 'audio' for item in probe['streams'])
     if narration_file and Path(narration_file).is_file() and not mute:
@@ -231,6 +242,7 @@ class PassageClipStudio:
             'patchMode': job.get('patchMode'), 'patchStart': job.get('patchStart'),
             'patchEnd': job.get('patchEnd'), 'reused': bool(job.get('reused')),
             'provider': bool(job.get('provider')),
+            'duration': job.get('duration'),
             'video': url,
             'url': url,
         }
@@ -379,13 +391,13 @@ class PassageClipStudio:
             with self.lock:
                 gen_dir, job_data, state = self._load(key)
                 job = dict(state['jobs'][job_id])
-            sec = self._clip_seconds(gen_dir, job_data)
+            shot = job_data['shots'][job['shot'] - 1]
+            sec = float(job.get('duration') or shot.get('duration') or self._clip_seconds(gen_dir, job_data))
             work_dir = gen_dir / 'rework' / job_id
             source = work_dir / 'source.mp4'
             output = work_dir / 'preview.mp4'
             work_dir.mkdir(parents=True, exist_ok=True)
             self._update_job(key, job_id, status='running', progress=12, message='正在准备镜头素材。')
-            shot = job_data['shots'][job['shot'] - 1]
             if not source.is_file():
                 original = self._raw(gen_dir, state, job['shot'], job.get('base'))
                 if job['kind'] == 'patch':
@@ -413,15 +425,43 @@ class PassageClipStudio:
                 narration_file = media.synthesize_narration(
                     narration_text, work_dir / 'narration.mp3', tone=shot.get('tone', '')
                 )
-            render_local(source, output, job['captions'], job['audio'] == 'mute', narration_file=narration_file, duration=sec)
-            self._update_job(key, job_id, status='ready', progress=100, message='候选版本可预览。')
+            preview_captions = list(job.get('captions') or [])
+            if not preview_captions and job['kind'] == 'video':
+                line_text = (shot.get('dialogue') or shot.get('narration') or '').strip()
+                if line_text:
+                    style = 'Dialogue' if (shot.get('dialogue') or '').strip() else ('Inner' if shot.get('voiceType') == 'inner' else 'Narration')
+                    win = media.detect_speech_window(
+                        source, sec, h3_prompt=(job.get('h3Prompt') or shot.get('h3Prompt') or ''), dialogue=line_text,
+                    ) if source.is_file() else None
+                    c_start, c_end = (win[0], win[1]) if win else (0.15, max(1.2, sec - 0.15))
+                    preview_captions = media.split_subtitle_cues(line_text, c_start, c_end, style=style)
+            render_local(source, output, preview_captions, job['audio'] == 'mute', narration_file=narration_file, duration=sec)
+            out_dur = sec
+            try:
+                out_dur = round(float(media.probe(output, 'format=duration').get('format', {}).get('duration') or sec), 2)
+            except Exception:
+                pass
+            self._update_job(key, job_id, status='ready', progress=100, duration=out_dur, message='候选版本可预览。')
         except Exception as error:
             traceback.print_exc()
             self._update_job(key, job_id, status='failed', message=str(error)[:800] or '任务处理失败。')
         finally:
             self.active.discard((key, job_id))
 
-    def _run_comfy_idempotent(self, key, job, shot_index, wf_mode, prompt, first_frame, last_frame, dur, target):
+    def _scene_ref_path(self, key, scene_id):
+        if not scene_id:
+            return None
+        clean = re.sub(r'[^a-zA-Z0-9_-]+', '', str(scene_id))[:48]
+        if not clean:
+            return None
+        folder = self.chapters.novel_directory(key[0]) / 'scenes'
+        for ext in ('.png', '.jpg', '.jpeg', '.webp'):
+            cand = folder / f'{clean}{ext}'
+            if cand.is_file() and cand.stat().st_size > 1000:
+                return cand
+        return None
+
+    def _run_comfy_idempotent(self, key, job, shot_index, wf_mode, prompt, first_frame, last_frame, dur, target, ref_audio=None, char_id='', extra_scene_ref=None):
         job_id = job['id']
         known_node = job.get('nodeUrl') or (self.comfy_pool.primary_url() if self.comfy_pool else job['provider']) or job['provider']
         template = json.loads((self.sample / 'workflow.json').read_text(encoding='utf-8'))
@@ -429,8 +469,8 @@ class PassageClipStudio:
         quality = job.get('quality', 'fast')
         prompt_id = job.get('promptId')
         client_id = f'passage-rework-{job_id}-{job["attempt"]}'
-        frames = [p for p in (first_frame, last_frame) if p]
-        fp = build_fingerprint(wf_mode, prompt, job['seed'], dur, quality, frames)
+        assets = [p for p in (first_frame, extra_scene_ref, last_frame, ref_audio) if p]
+        fp = build_fingerprint(wf_mode, prompt, job['seed'], dur, quality, assets)
         if not prompt_id and self.ledger:
             action, rec = self.ledger.acquire(fp, client_id, job.get('idempotencyKey'))
             if action == 'reuse':
@@ -460,11 +500,21 @@ class PassageClipStudio:
                     raise ValueError('该地址没有返回 ComfyUI 系统信息。')
                 up_first = media.upload_frame(base, first_frame) if first_frame else None
                 up_last = media.upload_frame(base, last_frame) if last_frame else None
+                up_extra = []
+                if extra_scene_ref and wf_mode == 'ref2v':
+                    up_extra.append(
+                        media.upload_file(base, extra_scene_ref, upload_name=f'scene_{extra_scene_ref.stem}{extra_scene_ref.suffix.lower()}')
+                    )
+                up_audio = (
+                    media.upload_file(base, ref_audio, upload_name=f'{char_id or "char"}_voice{ref_audio.suffix.lower()}')
+                    if (ref_audio and wf_mode == 'ref2v') else None
+                )
                 shot_label = f'第{key[1]}章第{key[2]}个片段第{shot_index:02d}镜头_返工'
                 workflow = media.make_workflow(
                     template, roles, {'prompt': prompt, 'name': shot_label},
                     up_first, job_id, job['seed'], mode=wf_mode, duration=dur,
-                    uploaded_last_image=up_last, quality=quality,
+                    uploaded_last_image=up_last, quality=quality, uploaded_audio=up_audio,
+                    extra_ref_images=up_extra or None,
                 )
                 self._update_job(key, job_id, pendingSubmission=True, nodeUrl=base)
                 try:
@@ -532,11 +582,27 @@ class PassageClipStudio:
                 frame = source.parent / f'rework_{job_id}_ref{ref.suffix}'
                 shutil.copyfile(ref, frame)
                 wf_mode = 'ref2v'
+        ref_audio = None
+        if wf_mode == 'ref2v' and char_id and self.chapters.characters and job['audio'] != 'mute' and (shot.get('dialogue') or '').strip():
+            ref_audio = self.chapters.characters.voice_ref_path(key[0], char_id)
+        scene_ref = self._scene_ref_path(key, shot.get('sceneId'))
+        extra_scene_ref = scene_ref if (frame and wf_mode == 'ref2v' and scene_ref) else None
+        if not frame and scene_ref:
+            frame = scene_ref
+            wf_mode = 'ref2v'
+        shot_for_prompt = dict(shot)
+        if job.get('h3Prompt'):
+            shot_for_prompt['h3Prompt'] = job['h3Prompt']
+        elif job['prompt'].strip() != (shot.get('prompt') or '').strip():
+            shot_for_prompt.pop('h3Prompt', None)
         prompt = media.compose_h3_prompt(
-            shot, job['prompt'], char_info, wf_mode=wf_mode, first_frame=frame,
-            allow_audio=(job['audio'] != 'mute'),
+            shot_for_prompt, job['prompt'], char_info, wf_mode=wf_mode, first_frame=frame,
+            allow_audio=(job['audio'] != 'mute'), has_ref_audio=bool(ref_audio),
         )
-        self._run_comfy_idempotent(key, job, index, wf_mode, prompt, frame, None, sec, source)
+        self._run_comfy_idempotent(
+            key, job, index, wf_mode, prompt, frame, None, sec, source,
+            ref_audio=ref_audio, char_id=char_id, extra_scene_ref=extra_scene_ref,
+        )
 
     def approve(self, key, index, job_id, expected):
         with self.lock:
@@ -584,11 +650,12 @@ class PassageClipStudio:
                     spec['postRendered'] = True
                 else:
                     sources.append(gen_dir / 'rework' / ver / 'source.mp4')
-                    text = ' '.join(c['text'] for c in approved_job.get('captions') or [])
-                    if (spec.get('dialogue') or '').strip():
-                        spec['dialogue'] = text
-                    else:
-                        spec['narration'] = text
+                    text = ' '.join(c['text'] for c in approved_job.get('captions') or []).strip()
+                    if text:
+                        if (spec.get('dialogue') or '').strip():
+                            spec['dialogue'] = text
+                        else:
+                            spec['narration'] = text
                     if approved_job.get('audio') == 'mute':
                         spec['muteAudio'] = True
             else:
