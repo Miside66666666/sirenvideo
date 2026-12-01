@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from threading import Lock
 from urllib.parse import urlsplit
 
+import consistency_skills
 import media
 
 MAX_SHOTS = 10
@@ -209,7 +210,7 @@ def build_system_prompt(shot_seconds=None):
 - 顶层 `newCharacters`：本段首次出现、有姓名有戏份且不在【小说角色设定卡】的新人物，申报 `id/name/appearance/portraitPrompt`（纯英文干净灰底影棚半身立绘；**不戴眼镜的角色严禁在 `portraitPrompt` 出现 `glasses` 单词**，写 `clear sharp uncovered eyes`！）。
 source 只需从【当前片段正文】逐字复制本镜核心原句（8 到 45 字以内），按原文顺序推进直到末尾。
 **单镜台词字数铁律**：每镜 `dialogue` 必须精炼口语化、严格 **≤ 28 个汉字**（绝不照搬四五十字长段原文，避免语音模型念不完截断！）。
-只输出合法 JSON 对象：{{"scenes":[...],"newCharacters":[...],"shots":[...]}}"""
+""" + (('\n' + consistency_skills.MANJU_LAOLI_CONTINUITY_PROMPT + '\n') if consistency_skills.skills_enabled() else '') + """只输出合法 JSON 对象：{"scenes":[...],"newCharacters":[...],"shots":[...]}"""
 
 
 class StoryboardError(ValueError):
@@ -356,6 +357,10 @@ def _format_user_prompt(context, compact_context=False):
                 f'【上一片段末尾已锁定场景与角色】scene="{lock_scene}"{sid_clause}，末尾人物 characterId="{last_prev.get("characterId", "")}"。'
                 + (f'若本片段未发生明确换场，所有现实戏镜头必须继续沿用 sceneId="{lock_scene_id}"，严禁切到走廊/卧室等其他房间！' if lock_scene_id else '若本片段未发生明显换场，请直接沿用该 scene。')
             )
+        if consistency_skills.skills_enabled():
+            ledger = consistency_skills.build_spatial_ledger_block(prev_list, lock_scene, lock_scene_id)
+            if ledger:
+                parts.append(ledger)
         parts.append('【上一片段末尾已审核镜头】\n' + json.dumps(prev_list, ensure_ascii=False))
     if context.get('existingDraft'):
         parts.append('【已有草稿参考】\n' + json.dumps(context['existingDraft'], ensure_ascii=False))

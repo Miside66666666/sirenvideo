@@ -4,14 +4,25 @@ Locks scene, framing, and character placement into a concrete 1344x768 opening f
 using only the existing cloud Z-Image-Turbo + MiniMax H3 models.
 Controlled by KEYFRAME_FIRST=0|1 (default 0 until A/B benchmark passes).
 """
+from __future__ import annotations
 import os
 import re
 import tempfile
 from pathlib import Path
 
-import cv2
-import numpy as np
-from PIL import Image, ImageOps
+try:
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None
+try:
+    from PIL import Image, ImageOps
+except ImportError:  # pragma: no cover
+    Image = None
+    ImageOps = None
 
 import critic_qa
 import media

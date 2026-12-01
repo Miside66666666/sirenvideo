@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
+import consistency_skills
 import fonts
 
 SHOT_SECONDS = 5
@@ -627,7 +628,8 @@ def _compile_h3_speech_and_bindings(h3_prompt, shot, wf_mode='i2v', first_frame=
     return _ensure_picture_bindings(text, wf_mode, first_frame, char_info, has_scene_ref)
 
 
-def compose_h3_prompt(shot, body, char_info=None, wf_mode='i2v', first_frame=None, allow_audio=True, has_ref_audio=False, has_scene_ref=False):
+def compose_h3_prompt(shot, body, char_info=None, wf_mode='i2v', first_frame=None, allow_audio=True,
+                      has_ref_audio=False, has_scene_ref=False, is_char_board=False, has_prev_tail_ref=False):
     """Build an Official MiniMax H3 6-section Ref2VA/I2VA prompt with optional <Audio 1> voice locking."""
     precompiled = (shot.get('h3Prompt') or '').strip() if isinstance(shot, dict) else ''
     if precompiled and allow_audio and (wf_mode == 'ref2v' or 'subject_definitions:' not in precompiled):
@@ -636,6 +638,18 @@ def compose_h3_prompt(shot, body, char_info=None, wf_mode='i2v', first_frame=Non
             synced, shot, wf_mode=wf_mode, first_frame=first_frame, char_info=char_info,
             has_ref_audio=(has_ref_audio and wf_mode == 'ref2v'), has_scene_ref=has_scene_ref,
         )
+        if consistency_skills.skills_enabled() and wf_mode == 'ref2v':
+            guarded = consistency_skills.enhance_h3_ref2v_prompt(
+                guarded,
+                wf_mode=wf_mode,
+                has_char_ref=bool(char_info or (shot.get('characterId') if isinstance(shot, dict) else '')),
+                is_char_board=is_char_board,
+                has_scene_ref=has_scene_ref,
+                scene_id=(shot.get('sceneId') or '') if isinstance(shot, dict) else '',
+                scene_desc=(shot.get('scene') or '') if isinstance(shot, dict) else '',
+                has_ref_audio=bool(has_ref_audio and (shot.get('dialogue') if isinstance(shot, dict) else '')),
+                has_prev_tail_ref=has_prev_tail_ref,
+            )
         return _ensure_no_text_rule(_sanitize_h3_character_traits(guarded, char_info))
 
     scene = (shot.get('scene') or '').strip()

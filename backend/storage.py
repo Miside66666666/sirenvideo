@@ -16,10 +16,10 @@ except ImportError:  # pragma: no cover
     Config = None
     BotoCoreError = ClientError = Exception
 
-DEFAULT_ENDPOINT = 'http://127.0.0.1:19000'
-DEFAULT_CONSOLE = 'http://127.0.0.1:19001'
-DEFAULT_ACCESS = 'minioadmin'
-DEFAULT_SECRET = 'minioadmin123'
+DEFAULT_ENDPOINT = ''
+DEFAULT_CONSOLE = ''
+DEFAULT_ACCESS = ''
+DEFAULT_SECRET = ''
 DEFAULT_BUCKET = 'story-rework-assets'
 
 
@@ -37,8 +37,8 @@ class ObjectStore:
     ):
         self.endpoint = (endpoint if endpoint is not None else os.environ.get('MINIO_ENDPOINT', DEFAULT_ENDPOINT)).strip().rstrip('/')
         self.console_url = (console_url if console_url is not None else os.environ.get('MINIO_CONSOLE_URL', DEFAULT_CONSOLE)).strip().rstrip('/')
-        self.access_key = access_key if access_key is not None else os.environ.get('MINIO_ACCESS_KEY', DEFAULT_ACCESS)
-        self.secret_key = secret_key if secret_key is not None else os.environ.get('MINIO_SECRET_KEY', DEFAULT_SECRET)
+        self.access_key = (access_key if access_key is not None else os.environ.get('MINIO_ACCESS_KEY', DEFAULT_ACCESS)).strip()
+        self.secret_key = (secret_key if secret_key is not None else os.environ.get('MINIO_SECRET_KEY', DEFAULT_SECRET)).strip()
         self.bucket = bucket if bucket is not None else os.environ.get('MINIO_BUCKET', DEFAULT_BUCKET)
         self.presign_redirect = (
             bool(presign_redirect)
@@ -52,7 +52,7 @@ class ObjectStore:
 
     @property
     def configured(self):
-        return bool(self.endpoint and boto3 is not None)
+        return bool(self.endpoint and self.access_key and self.secret_key and boto3 is not None)
 
     def _tcp_open(self, timeout=0.35):
         if not self.endpoint:

@@ -23,8 +23,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 
-import cv2
-import numpy as np
+try:
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None
 
 import media
 
@@ -145,6 +151,8 @@ def engine_capabilities():
 
 def _imread_unicode(path):
     """Read image supporting Windows Unicode paths (e.g., Chinese directories)."""
+    if cv2 is None or np is None:
+        return None
     data = np.fromfile(str(path), dtype=np.uint8)
     if data.size == 0:
         return None
@@ -153,6 +161,8 @@ def _imread_unicode(path):
 
 def _sample_video_frames(video_path, count=6):
     """Uniformly sample RGB/BGR frames from video_path using OpenCV."""
+    if cv2 is None:
+        return []
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         return []
@@ -289,7 +299,12 @@ def check_face_similarity(video_path, ref_image_path, threshold=None, frames=Non
 
     app = _get_insightface()
     if app is not None:
-        ref_faces = app.get(ref_img)
+        # For horizontal 4-zone turnaround character boards (left 1/4 close-up portrait + right 3/4 full-body views),
+        # prefer the left close-up face zone so ArcFace always locks onto the highest-resolution front face.
+        rh, rw = ref_img.shape[:2]
+        ref_faces = app.get(ref_img[:, :int(rw * 0.42)]) if rw > rh * 1.3 else []
+        if not ref_faces:
+            ref_faces = app.get(ref_img)
         if ref_faces:
             ref_emb = max(ref_faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])).normed_embedding
             sims = []

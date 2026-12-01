@@ -9,6 +9,7 @@ Provides zero-GPU local post-production for short-drama passages and full chapte
    sidechain ducking (BGM automatically yields under dialogue and swells gently in cut pauses).
 5. Re-timed high-contrast short-drama ASS subtitles and gentle cinema unsharp polish.
 """
+from __future__ import annotations
 import json
 import math
 import os
@@ -18,11 +19,23 @@ import subprocess
 import tempfile
 import wave
 from pathlib import Path
-import numpy as np
-from scipy.signal import butter, sosfiltfilt
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None
+try:
+    from scipy.signal import butter, sosfiltfilt
+except ImportError:  # pragma: no cover
+    butter = None
+    sosfiltfilt = None
 
 import fonts
 import media
+
+
+def _require_dsp():
+    if np is None or butter is None or sosfiltfilt is None:
+        raise RuntimeError('音频母带与配乐引擎需要安装 numpy 和 scipy：pip install -r backend/requirements.txt')
 
 
 MOOD_PROFILES = {
@@ -55,6 +68,7 @@ def _run_ffmpeg(cmd, cwd=None):
 
 def detect_vocal_bounds(mp4: Path, work_dir: Path):
     """Detect active vocal speech window via adaptive 280-3400Hz RMS envelope."""
+    _require_dsp()
     wav = work_dir / f'vad_{mp4.stem}_{abs(hash(str(mp4))) % 100000}.wav'
     _run_ffmpeg([
         'ffmpeg', '-y', '-i', str(mp4), '-ac', '1', '-ar', '16000',

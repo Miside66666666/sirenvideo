@@ -462,6 +462,54 @@ class V7Stage6And7Tests(unittest.TestCase):
         )
         self.assertFalse(ok3)
 
+    def test_v73_consistency_skills_integration(self):
+        import consistency_skills
+        import media
+        import storyboard
+
+        # 1. XiaoLuo 4-zone character turnaround board prompt
+        board_p = consistency_skills.build_character_board_prompt('金发女记者', '三十岁西方女性，金发，深蓝西装', wears_glasses=False)
+        self.assertIn('strict 90-degree side profile', board_p)
+        self.assertIn('180-degree rear back view', board_p)
+        self.assertNotIn('glasses', board_p.lower())
+
+        # 2. Manju-Laoli continuity rules injected in storyboard system prompt & spatial ledger
+        sys_p = storyboard.build_system_prompt()
+        self.assertIn('180°', sys_p)
+        self.assertIn('[reference generation + audio reference]', sys_p)
+        ledger = consistency_skills.build_spatial_ledger_block(
+            [{'characterId': 'lin_feng', 'scene': '发布会大厅', 'sceneId': 'press_conference_hall', 'placement': {'facing': 'left', 'scale': 'medium'}, 'action': '指向台下记者'}],
+            lock_scene='发布会大厅', lock_scene_id='press_conference_hall',
+        )
+        self.assertIn('press_conference_hall', ledger)
+        self.assertIn('180°', ledger)
+
+        # 3. H3 Ref2VA protocol enhancement: task prefix + board de-grid + forced scene anchor + Picture 3 tail anchor
+        shot = {
+            'dialogue': '没人比我更懂面壁！',
+            'voiceType': 'dialogue',
+            'characterId': 'lin_feng',
+            'sceneId': 'press_conference_hall',
+            'h3Prompt': (
+                'subject_definitions:\n<Subject 1> is Lin Feng from <Picture 1>.\n'
+                'summary:\nLin Feng delivers a bold line.\n'
+                'retention_analysis:\n<Subject 1> keeps his face.\n'
+                'detailed_description:\n[Shot 1] Close-up of <Subject 1> raising one finger.\n'
+                'overall_soundscape:\ncrowd gasps.\n'
+                'non_diegetic_music: N/A'
+            ),
+        }
+        compiled = media.compose_h3_prompt(
+            shot, 'prompt', char_info={'name': '林枫', 'appearance': '黑发金丝眼镜'},
+            wf_mode='ref2v', first_frame='lin_feng_board.png',
+            has_ref_audio=True, has_scene_ref=True, is_char_board=True, has_prev_tail_ref=True,
+        )
+        self.assertIn('[reference generation + audio reference]', compiled)
+        self.assertIn('NEVER render a split-screen', compiled)
+        self.assertIn('[Environment Lock]', compiled)
+        self.assertIn('press conference hall', compiled)
+        self.assertIn('<Picture 3>', compiled)
+
 
 if __name__ == '__main__':
     unittest.main()

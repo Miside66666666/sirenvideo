@@ -1,2 +1,9 @@
+# Core runtime (demo mode only needs Python 3.10+ stdlib + FFmpeg; install below for full QA, mastering, PDF & TTS)
 pypdf>=5.0,<7
 edge-tts>=6.1,<8
+numpy>=1.26,<3
+scipy>=1.12,<2
+opencv-python-headless>=4.9,<5
+Pillow>=10.0,<12
+boto3>=1.34,<2
+paramiko>=3.4,<5

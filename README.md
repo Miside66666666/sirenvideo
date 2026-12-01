@@ -4,15 +4,40 @@
 
 ## 快速打开
 
-安装 Python 3.10 或更高版本和 FFmpeg，确保 `python`、`ffmpeg`、`ffprobe` 均在 PATH 中。建议系统装有微软雅黑或可显示中文字幕的字体。
+安装 Python 3.10 或更高版本和 FFmpeg，确保 `python`、`ffmpeg`、`ffprobe` 均在 PATH 中。建议系统装有微软雅黑或 Noto Sans CJK 等中文字体。
 
-从本目录执行：
+### 1. 零依赖演示模式（仅需 Python 标准库 + FFmpeg）
+
+直接从本目录执行（无需安装 `numpy`/`cv2` 等重依赖即可启动并浏览示例工作台）：
 
 ```powershell
 python backend/server.py
 ```
 
 打开 http://127.0.0.1:8765/。从小说库进入《破壁三体》，再打开「第一章开场」即可进入片段工作台。随包提供编译好的 Vue 前端和示例镜头，可跳过 npm。
+
+### 2. 完整生产依赖（多维 QA / 广播级母带 / PDF 解析 / Edge-TTS）
+
+```powershell
+python -m pip install -r backend/requirements.txt
+```
+
+如需运行云端完整 CPU 感知质检（InsightFace ArcFace / Faster-Whisper / RapidOCR），请参阅 `deploy/requirements-cloud.txt` 与 `deploy/cloud_setup.sh`。
+
+### 3. 冒烟测试与单元测试
+
+```powershell
+# 零依赖冒烟测试（验证 import server、启动服务并访问 /api/novels）
+python -m unittest backend/tests/test_smoke.py -v
+
+# 全量后端单元测试（安装 backend/requirements.txt 后）
+python -m unittest discover -s backend/tests -v
+```
+
+### 安全提示
+
+- 后端默认仅绑定本机回环地址 `127.0.0.1:8765` 且不内置多用户鉴权，面向本地单人工作台使用；如需通过反向代理或公网隧道暴露，**请务必在外层网关增加身份认证与访问控制**。
+- 所有 API Key、SSH 密码及可选 MinIO 凭据均通过本地 `.env`（已被 `.gitignore` 忽略）或环境变量传入，切勿提交到仓库；配置模板见 `.env.example`。
 
 ## 修改 Vue 源码
 

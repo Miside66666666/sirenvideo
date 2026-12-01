@@ -89,7 +89,11 @@ PY
 def ssh_connect(host, port, user, password):
     import paramiko
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.load_system_host_keys()
+    if os.environ.get('SSH_TRUST_UNKNOWN_HOST', '0').strip().lower() in ('1', 'true', 'yes'):
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    else:
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
     client.connect(host, port=port, username=user, password=password, timeout=15)
     client.get_transport().set_keepalive(25)
     return client
